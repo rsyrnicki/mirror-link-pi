@@ -777,6 +777,10 @@ REOPEN_TITLE = "PHONE RESTARTED?"
 REOPEN_LINES = ("1. PHONE: HOTSPOT OFF, JOIN THE WI-FI {ssid}",
                 "2. DEVELOPER OPTIONS > WIRELESS DEBUGGING ON",
                 "3. WAIT: THE PI TURNS PORT 5555 BACK ON")
+# The page's message line (40 characters) as the steps go by.
+REOPEN_WAITING = "NO CODE NEEDED UNLESS THE PI ASKS"
+REOPEN_JOINED = "PHONE IS ON THE WI-FI: NOW STEP 2"
+REOPEN_CONNECTED = "CONNECTED. TURNING PORT 5555 ON ..."
 
 
 def join_phone_hotspot(interface: str, *, run=subprocess.run) -> bool:
@@ -1206,6 +1210,10 @@ class PhoneLink:
             return ""
         if self.client_mode:
             return self._find_on_phone_hotspot(ips[0])
+        if self.rearm_tcpip and self.pairing and self.switch is not None and \
+                self.pairing.message == REOPEN_WAITING and \
+                time.monotonic() >= self._pairing_dismissed_until:
+            self._show_pairing(ips[0], NOT_FOUND_HINT)    # step 1 done: say so at once
         for ip in ips:
             targets = [f"{ip}:{self.cfg.legacy_port}"] if self.cfg.legacy_port else []
             last = self._remembered_port()
@@ -1276,15 +1284,16 @@ class PhoneLink:
         state = tcp_port_state(ip, port)
         if state != "closed":
             self._closed_since = None
+            # The car's status line has room for ~37 characters.
             if state == "open":             # adb refused: the phone's prompt not answered?
-                self._set_status(f"port {port}: allow the Pi on the phone")
+                self._set_status("on the phone: allow USB debugging")
             else:
-                self._set_status(f"phone at {ip}: no answer on port {port}")
+                self._set_status(f"phone doesn't answer on port {port}")
             return ""
         now = time.monotonic()
         if self._closed_since is None:
             self._closed_since = now
-        self._set_status(f"port {port} closed: phone restarted?")
+        self._set_status("phone restarted? wait for the steps")
         if now - self._closed_since >= PORT_CLOSED_FALLBACK_AFTER and self.on_port_closed:
             callback, self.on_port_closed = self.on_port_closed, None
             self._event("phone_port_closed", target=target,
@@ -1303,10 +1312,11 @@ class PhoneLink:
         self._rearm_tries = 0
         self._unreachable_since = None
         self._last_scan = float("-inf")
-        self._set_status(f"join Wi-Fi {ssid}, wireless debugging on")
+        self._set_status(f"Wi-Fi {ssid}, debugging on")
         if self.pairing and self.switch is not None:
             self.pairing.set_intro(REOPEN_TITLE,
                                    [line.format(ssid=ssid.upper()) for line in REOPEN_LINES])
+            self.pairing.set_message(REOPEN_WAITING)
             self._pairing_dismissed_until = 0.0
             self.switch.show(self.pairing.frame)
             self._event("phone_pairing_shown", ip="", port="", reason="reopen port")
@@ -1322,6 +1332,9 @@ class PhoneLink:
             return serial
         self._rearm_tries += 1
         self._set_status(f"turning port {port} back on")
+        if self.pairing and self.switch is not None and self.switch.showing(self.pairing.frame):
+            from .pairing import GOOD
+            self.pairing.set_message(REOPEN_CONNECTED, GOOD)
         out = self.adb.run("tcpip", str(port), serial=serial, timeout=15)
         self._event("phone_tcpip", serial=serial, rc=out.returncode,
                     output=(out.stdout + out.stderr).strip()[:200])
@@ -1368,15 +1381,22 @@ class PhoneLink:
 
     def _show_pairing(self, ip: str, hint: str = "") -> None:
         self._pair_ip = ip
+        if self.rearm_tcpip and hint == NOT_FOUND_HINT:
+            # Reopening port 5555: the phone is on our Wi-Fi, Wireless debugging is off.
+            hint = REOPEN_JOINED
+        elif self.rearm_tcpip and hint == REFUSED_HINT:
+            self.pairing.set_intro()          # it needs pairing: show how to get the code
         # Hints replace each other, never a pairing result or what is being typed.
         if hint and not self.pairing.code and not self.pairing.busy and \
-                self.pairing.message in ("", NOT_FOUND_HINT, REFUSED_HINT) and \
+                self.pairing.message in ("", NOT_FOUND_HINT, REFUSED_HINT,
+                                         REOPEN_WAITING, REOPEN_JOINED) and \
                 self.pairing.message != hint:
             self.pairing.set_message(hint)
         if not self.switch.showing(self.pairing.frame):
             self.switch.show(self.pairing.frame)
             self._event("phone_pairing_shown", ip=ip, port=self.pairing.port)
-        self._set_status("phone doesn't know this Pi: pair it on the car screen")
+        if hint != REOPEN_JOINED:
+            self._set_status("phone doesn't know this Pi: pair it on the car screen")
 
     def _pairing_pointer(self, x: int, y: int, buttons: int) -> None:
         pressed = bool(buttons & 1)

@@ -566,7 +566,7 @@ def test_open_but_refusing_port_is_no_reason_for_the_fallback(monkeypatch, tmp_p
     for _ in range(3):
         link._find_device()
         clock[0] += ph.PORT_CLOSED_FALLBACK_AFTER
-    assert not fired and "allow the Pi" in link.status
+    assert not fired and "allow USB debugging" in link.status
 
 
 def test_fallback_turns_the_fixed_port_back_on(monkeypatch, tmp_path):
@@ -583,9 +583,15 @@ def test_fallback_turns_the_fixed_port_back_on(monkeypatch, tmp_path):
     assert switch.showing(link.pairing.frame)
     assert link.pairing.title == ph.REOPEN_TITLE
     assert "MIRRORLINK-PI" in link.pairing.intro[0]
+    assert link.pairing.message == ph.REOPEN_WAITING     # the code fields: not needed
+    assert len(link.status) <= 37                       # fits the car's status line
     serial = link._find_device()                        # Wireless debugging, scanned port
     assert serial == "192.168.8.44:41669"
+    assert link.pairing.message == ph.REOPEN_JOINED      # step 1 done, said at once
+    messages = []
+    link.pairing.set_message = lambda text, colour="": messages.append(text)
     assert link._rearm(serial) == "192.168.8.44:5555"
+    assert messages == [ph.REOPEN_CONNECTED]
     assert ("tcpip", "5555") in adb.calls and ("disconnect", serial) in adb.calls
     assert not link.rearm_tcpip
     assert link.pairing.title != ph.REOPEN_TITLE          # back to pairing's own text
@@ -598,3 +604,25 @@ def test_park_phone_hotspot_client_turns_autoconnect_off():
         run=lambda cmd, **kw: calls.append(cmd) or types.SimpleNamespace(returncode=0))
     assert calls[0][-2:] == ["connection.autoconnect", "no"]
     assert calls[1] == ["nmcli", "connection", "down", ph.PHONE_HOTSPOT_CONNECTION]
+
+
+def test_reopen_page_switches_to_pairing_steps_when_the_phone_refuses(tmp_path):
+    from mlpi.canvas import Canvas
+    from mlpi.pairing import TITLE
+    from mlpi.video import DisplaySwitch
+    switch = DisplaySwitch(Canvas(800, 480))
+    link = _client_link(_HotspotAdb(), tmp_path, switch)
+    link.start_reopening_port("MirrorLink-Pi", "192.168.8.1", lambda: [])
+    link._show_pairing("192.168.8.44", ph.NOT_FOUND_HINT)
+    assert link.pairing.message == ph.REOPEN_JOINED and link.pairing.title == ph.REOPEN_TITLE
+    link._show_pairing("192.168.8.44", ph.REFUSED_HINT)  # the phone forgot the Pi
+    assert link.pairing.message == ph.REFUSED_HINT and link.pairing.title == TITLE
+
+
+def test_client_mode_status_texts_fit_the_car_status_line():
+    for text in ("waiting for the phone's hotspot", "phone restarted? wait for the steps",
+                 "on the phone: allow USB debugging", "phone doesn't answer on port 5555",
+                 "Wi-Fi MirrorLink-Pi, debugging on"):
+        assert len(text) <= 37
+    for message in (ph.REOPEN_WAITING, ph.REOPEN_JOINED, ph.REOPEN_CONNECTED):
+        assert len(message) <= 40                       # the pairing page's message line
