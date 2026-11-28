@@ -4,7 +4,17 @@
 
 - New `wifi_mode = "client"`: the Pi joins the phone's hotspot instead of running its
   own Wi-Fi. The phone keeps its mobile internet, and the Pi connects by itself as soon
-  as the hotspot is on (retrying every 5 s). See docs/phone-mode.md.
+  as the hotspot is on (retrying every 5 s). Wireless debugging can't be on while the
+  phone is a hotspot, so this mode uses adb's fixed port 5555 (`adb tcpip 5555` once);
+  on the hotspot the Pi tries only that port. In daily use since November 2026: turn on
+  the hotspot, and the phone is on the car screen a few seconds later. See
+  docs/phone-mode.md.
+- After a phone restart (port 5555 closed again) the Pi turns the port back on itself,
+  without the laptop: it falls back to its own Wi-Fi, the car screen says what to do
+  (join that Wi-Fi, Wireless debugging on), and once connected the Pi runs
+  `adb tcpip 5555`. From the next start the phone's hotspot is enough again.
+- `update-pi.sh` and `collect-logs.sh --pi` say that they run without sudo (with sudo
+  they looked for the SSH key in root's home and gave a misleading error).
 - The Pi checks its power supply every second during the first minute after a start
   and writes any under-voltage alarm to the card at once. Several starts in the car
   ended ~22 s after power-on (when the Wi-Fi hotspot comes up) without a trace; this

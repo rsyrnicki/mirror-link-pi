@@ -122,12 +122,16 @@ card is prepared completely on the laptop and the Pi never needs internet.
 
 ## Phone mode (scrcpy)
 
-The Pi mirrors an Android phone over its own Wi-Fi hotspot with
+The Pi mirrors an Android phone over Wi-Fi with
 [scrcpy](https://github.com/Genymobile/scrcpy): the phone renders an 800×480 virtual
 display, the Pi decodes it and sends it to the car through the MirrorLink session above,
 and car touches go back to the phone. The Pi draws its own launcher with big tiles for
 your favourite apps. Internet stays on the phone's mobile data; audio stays on the
 phone's Bluetooth link to the car. See [`docs/phone-mode.md`](docs/phone-mode.md).
+
+Two ways to connect: the Pi runs its own Wi-Fi and the phone joins it (the default), or
+the **phone turns on its hotspot and the Pi joins it** (`wifi_mode = "client"`): then
+starting in the car is one tap on the phone's Mobile Hotspot tile.
 
 ## Quick start
 

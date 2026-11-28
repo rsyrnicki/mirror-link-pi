@@ -317,6 +317,10 @@ MDNS_ADDR = ("224.0.0.251", 5353)
 ADB_TLS_SERVICE = "_adb-tls-connect._tcp.local"
 ADB_PAIRING_SERVICE = "_adb-tls-pairing._tcp.local"   # while "Pair with code" is open
 PAIR_PAGE_AFTER = 20.0     # s on the hotspot without adb before the car shows pairing
+# wifi_mode = "client": s that port 5555 must stay closed (the phone restarted, so adb's
+# TCP mode is off) before the Pi falls back to its own Wi-Fi to have it turned back on.
+PORT_CLOSED_FALLBACK_AFTER = 20.0
+REARM_ATTEMPTS = 2         # `adb tcpip` tries per fallback before giving up on it
 TYPE_A, TYPE_PTR, TYPE_SRV = 1, 12, 33
 
 
@@ -744,6 +748,37 @@ def wifi_gateway(interface: str, route_file: str = "/proc/net/route") -> str:
     return ""
 
 
+def park_phone_hotspot_client(*, run=subprocess.run) -> None:
+    """Leave the phone's hotspot and don't rejoin it until the next start (which
+    turns autoconnect back on): for the fallback to the Pi's own Wi-Fi."""
+    for cmd in (["nmcli", "connection", "modify", PHONE_HOTSPOT_CONNECTION,
+                 "connection.autoconnect", "no"],
+                ["nmcli", "connection", "down", PHONE_HOTSPOT_CONNECTION]):
+        try:
+            run(cmd, capture_output=True, text=True, timeout=30)   # may already be down
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def tcp_port_state(ip: str, port: int, timeout: float = 2.0) -> str:
+    """"open", "closed" (the phone answered: nothing listens there) or "no answer"."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return "open"
+    except ConnectionRefusedError:
+        return "closed"
+    except OSError:
+        return "no answer"
+
+
+# The car screen while the Pi waits for the phone on its own Wi-Fi to reopen port 5555
+# (title, then three lines; {ssid} = the Pi's Wi-Fi).
+REOPEN_TITLE = "PHONE RESTARTED?"
+REOPEN_LINES = ("1. PHONE: HOTSPOT OFF, JOIN THE WI-FI {ssid}",
+                "2. DEVELOPER OPTIONS > WIRELESS DEBUGGING ON",
+                "3. WAIT: THE PI TURNS PORT 5555 BACK ON")
+
+
 def join_phone_hotspot(interface: str, *, run=subprocess.run) -> bool:
     """One attempt to connect now (NetworkManager alone rescans only every minute or
     two once nothing is found). True if the connection came up."""
@@ -808,6 +843,14 @@ class PhoneLink:
         self._serial = ""
         self._last_scan = float("-inf")
         self._offline_count = 0                   # connects that hung (offline/timeout)
+        # wifi_mode = "client" (set by the runner): the phone is the hotspot, so only
+        # adb's fixed port can work (Wireless debugging needs the phone on a Wi-Fi).
+        self.client_mode = False
+        self.on_port_closed: Callable[[], None] | None = None   # → fallback, once
+        self._closed_since: float | None = None
+        # After the fallback: turn adb's fixed port back on once connected.
+        self.rearm_tcpip = False
+        self._rearm_tries = 0
 
     # ----- helpers -----
 
@@ -1161,6 +1204,8 @@ class PhoneLink:
                              if getattr(self.cfg, "wifi_mode", "") == "client"
                              else "waiting for the phone on Wi-Fi")
             return ""
+        if self.client_mode:
+            return self._find_on_phone_hotspot(ips[0])
         for ip in ips:
             targets = [f"{ip}:{self.cfg.legacy_port}"] if self.cfg.legacy_port else []
             last = self._remembered_port()
@@ -1212,6 +1257,96 @@ class PhoneLink:
             # (it connects by itself once that's fixed); pairing is the second guess.
             self._show_pairing(ips[0], NOT_FOUND_HINT)
         return ""
+
+    # ----- on the phone's hotspot (wifi_mode = "client") -----
+
+    def _tcpip_port(self) -> int:
+        return getattr(self.cfg, "legacy_port", 0) or 5555
+
+    def _find_on_phone_hotspot(self, ip: str) -> str:
+        """Only adb's fixed port: no mDNS, port scan or pairing, none of which work while
+        the phone is the hotspot. If the port stays closed, the phone has restarted
+        (that turns adb's TCP mode off): hand over to the fallback."""
+        port = self._tcpip_port()
+        target = f"{ip}:{port}"
+        found = self._try_targets([target])
+        if found:
+            self._closed_since = None
+            return found
+        state = tcp_port_state(ip, port)
+        if state != "closed":
+            self._closed_since = None
+            if state == "open":             # adb refused: the phone's prompt not answered?
+                self._set_status(f"port {port}: allow the Pi on the phone")
+            else:
+                self._set_status(f"phone at {ip}: no answer on port {port}")
+            return ""
+        now = time.monotonic()
+        if self._closed_since is None:
+            self._closed_since = now
+        self._set_status(f"port {port} closed: phone restarted?")
+        if now - self._closed_since >= PORT_CLOSED_FALLBACK_AFTER and self.on_port_closed:
+            callback, self.on_port_closed = self.on_port_closed, None
+            self._event("phone_port_closed", target=target,
+                        seconds=round(now - self._closed_since, 1))
+            callback()
+        return ""
+
+    def start_reopening_port(self, ssid: str, local_ip: str,
+                             candidates: Callable[[], list[str]]) -> None:
+        """The runner switched to the Pi's own Wi-Fi: look for the phone there the
+        usual way (Wireless debugging), then turn adb's fixed port back on."""
+        self.candidates = candidates
+        self.local_ip = local_ip
+        self.client_mode = False
+        self.rearm_tcpip = True
+        self._rearm_tries = 0
+        self._unreachable_since = None
+        self._last_scan = float("-inf")
+        self._set_status(f"join Wi-Fi {ssid}, wireless debugging on")
+        if self.pairing and self.switch is not None:
+            self.pairing.set_intro(REOPEN_TITLE,
+                                   [line.format(ssid=ssid.upper()) for line in REOPEN_LINES])
+            self._pairing_dismissed_until = 0.0
+            self.switch.show(self.pairing.frame)
+            self._event("phone_pairing_shown", ip="", port="", reason="reopen port")
+
+    def _rearm(self, serial: str) -> str:
+        """Connected over Wireless debugging after the fallback: `adb tcpip` turns the
+        fixed port back on (adb restarts on the phone, so the connection drops), then
+        connect there. Next drive the phone's hotspot alone is enough again."""
+        port = self._tcpip_port()
+        host, _, current = serial.rpartition(":")
+        if not host or current == str(port):
+            self._rearm_done()
+            return serial
+        self._rearm_tries += 1
+        self._set_status(f"turning port {port} back on")
+        out = self.adb.run("tcpip", str(port), serial=serial, timeout=15)
+        self._event("phone_tcpip", serial=serial, rc=out.returncode,
+                    output=(out.stdout + out.stderr).strip()[:200])
+        self.adb.run("disconnect", serial, timeout=8)
+        target = f"{host}:{port}"
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not self._stop.is_set():
+            self._stop.wait(1.5)
+            found = self._try_targets([target])
+            if found:
+                self._rearm_done()
+                return found
+        if self._rearm_tries >= REARM_ATTEMPTS:
+            self.rearm_tcpip = False                     # stream without it, don't loop
+            self._event("phone_tcpip_failed", target=target)
+        return ""                                        # found again on the next round
+
+    def _rearm_done(self) -> None:
+        self.rearm_tcpip = False
+        self._event("phone_tcpip_on", port=self._tcpip_port())
+        if self.session:
+            self.session.note("PHONE PORT", f"{self._tcpip_port()} back on: next time the "
+                              "phone's hotspot is enough")
+        if self.pairing:
+            self.pairing.set_intro()
 
     # ----- pairing from the car screen -----
 
@@ -1607,6 +1742,8 @@ class PhoneLink:
         canvas_source = self.switch.canvas
         while not self._stop.is_set():
             serial = self._find_device()
+            if serial and self.rearm_tcpip:
+                serial = self._rearm(serial)
             if not serial:
                 self._stop.wait(3.0)
                 continue

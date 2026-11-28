@@ -3,7 +3,10 @@ from __future__ import annotations
 import struct
 import types
 
+import pytest
+
 from mlpi import phone as ph
+from mlpi.session import Session
 
 
 def test_touch_message_matches_scrcpy_test_vector():
@@ -476,3 +479,122 @@ def test_wifi_gateway_is_the_phone(tmp_path):
     assert ph.wifi_gateway("wlan0", str(route)) == "192.168.43.1"
     assert ph.wifi_gateway("usb0", str(route)) == ""
     assert ph.wifi_gateway("wlan0", str(tmp_path / "missing")) == ""
+
+
+def test_tcp_port_state_tells_closed_from_open():
+    import socket as sk
+    srv = sk.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    port = srv.getsockname()[1]
+    assert ph.tcp_port_state("127.0.0.1", port) == "open"
+    srv.close()
+    assert ph.tcp_port_state("127.0.0.1", port) == "closed"
+
+
+class _HotspotAdb:
+    """adb on the phone's hotspot: port 5555 works only while ``tcpip_on``."""
+
+    def __init__(self, tcpip_on=True):
+        self.tcpip_on = tcpip_on
+        self.calls = []
+        self.last_output = ""
+
+    def devices(self):
+        return []
+
+    def connect(self, target):
+        self.calls.append(("connect", target))
+        ok = not target.endswith(":5555") or self.tcpip_on
+        self.last_output = "connected to " + target if ok else "failed to connect"
+        return ok
+
+    def state(self, target):
+        return "device"
+
+    def run(self, *args, serial="", timeout=20.0):
+        self.calls.append(args)
+        if args[0] == "tcpip":
+            self.tcpip_on = True
+        return types.SimpleNamespace(returncode=0, stdout="restarting in TCP mode port: 5555",
+                                     stderr="")
+
+
+def _client_link(adb, tmp_path, switch=None):
+    session = Session(tmp_path / "sessions" / "0001")
+    cfg = types.SimpleNamespace(adb="adb", adb_home="", legacy_port=5555, interface="wlan0",
+                                launcher=False, wifi_mode="client")
+    frame = switch.new_video_frame() if switch else types.SimpleNamespace(width=800, height=480)
+    link = ph.PhoneLink(cfg, frame, switch, session=session,
+                        candidates=lambda: ["10.30.107.252"], adb=adb)
+    link.client_mode = True
+    return link
+
+
+def test_client_mode_tries_only_the_fixed_port(monkeypatch, tmp_path):
+    monkeypatch.setattr(ph, "scan_open_ports", lambda *a: pytest.fail("no scan on hotspot"))
+    monkeypatch.setattr(ph, "discover_adb_tls", lambda *a, **k: pytest.fail("no mDNS"))
+    adb = _HotspotAdb(tcpip_on=True)
+    link = _client_link(adb, tmp_path)
+    assert link._find_device() == "10.30.107.252:5555"
+    assert [c for c in adb.calls if c[0] == "connect"] == [("connect", "10.30.107.252:5555")]
+
+
+def test_closed_port_on_the_phone_hotspot_triggers_the_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(ph, "scan_open_ports", lambda *a: pytest.fail("no scan on hotspot"))
+    monkeypatch.setattr(ph, "tcp_port_state", lambda ip, port: "closed")
+    clock = [1000.0]
+    monkeypatch.setattr(ph.time, "monotonic", lambda: clock[0])
+    fired = []
+    link = _client_link(_HotspotAdb(tcpip_on=False), tmp_path)
+    link.on_port_closed = lambda: fired.append(1)
+    assert link._find_device() == "" and "phone restarted" in link.status and not fired
+    clock[0] += ph.PORT_CLOSED_FALLBACK_AFTER
+    assert link._find_device() == "" and fired == [1]
+    clock[0] += 60
+    link._find_device()
+    assert fired == [1]                                   # only once
+
+
+def test_open_but_refusing_port_is_no_reason_for_the_fallback(monkeypatch, tmp_path):
+    monkeypatch.setattr(ph, "tcp_port_state", lambda ip, port: "open")
+    clock = [1000.0]
+    monkeypatch.setattr(ph.time, "monotonic", lambda: clock[0])
+    fired = []
+    link = _client_link(_HotspotAdb(tcpip_on=False), tmp_path)
+    link.on_port_closed = lambda: fired.append(1)
+    for _ in range(3):
+        link._find_device()
+        clock[0] += ph.PORT_CLOSED_FALLBACK_AFTER
+    assert not fired and "allow the Pi" in link.status
+
+
+def test_fallback_turns_the_fixed_port_back_on(monkeypatch, tmp_path):
+    from mlpi.canvas import Canvas
+    from mlpi.video import DisplaySwitch
+    monkeypatch.setattr(ph, "discover_adb_tls", lambda *a, **k: [])
+    monkeypatch.setattr(ph, "scan_open_ports", lambda *a: [41669])
+    switch = DisplaySwitch(Canvas(800, 480))
+    adb = _HotspotAdb(tcpip_on=False)
+    link = _client_link(adb, tmp_path, switch)
+    link._stop.wait = lambda s: False                    # no real sleeping
+    link.start_reopening_port("MirrorLink-Pi", "192.168.8.1", lambda: ["192.168.8.44"])
+    assert not link.client_mode and link.rearm_tcpip
+    assert switch.showing(link.pairing.frame)
+    assert link.pairing.title == ph.REOPEN_TITLE
+    assert "MIRRORLINK-PI" in link.pairing.intro[0]
+    serial = link._find_device()                        # Wireless debugging, scanned port
+    assert serial == "192.168.8.44:41669"
+    assert link._rearm(serial) == "192.168.8.44:5555"
+    assert ("tcpip", "5555") in adb.calls and ("disconnect", serial) in adb.calls
+    assert not link.rearm_tcpip
+    assert link.pairing.title != ph.REOPEN_TITLE          # back to pairing's own text
+    assert "PHONE PORT" in (tmp_path / "sessions" / "0001" / "summary.txt").read_text()
+
+
+def test_park_phone_hotspot_client_turns_autoconnect_off():
+    calls = []
+    ph.park_phone_hotspot_client(
+        run=lambda cmd, **kw: calls.append(cmd) or types.SimpleNamespace(returncode=0))
+    assert calls[0][-2:] == ["connection.autoconnect", "no"]
+    assert calls[1] == ["nmcli", "connection", "down", ph.PHONE_HOTSPOT_CONNECTION]

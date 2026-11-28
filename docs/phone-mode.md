@@ -156,8 +156,11 @@ way round, the **phone runs its hotspot and the Pi joins it**:
 
 - the phone keeps its own mobile internet (no "no internet" prompt, nothing to set);
 - the Pi joins by itself as soon as the hotspot is on (it tries every 5 s);
-- in the car: the **Mobile Hotspot** tile, then wait (or no tap at all, see below).
-  Wireless debugging isn't used in this mode: see the next paragraphs.
+- in the car: the **Mobile Hotspot** tile, then wait; the phone's picture is there a few
+  seconds later. Wireless debugging isn't used in this mode: see the next paragraphs.
+
+In daily use with the Galaxy A56 and the VW Polo since November 2026: of the two modes,
+this is the one with the fewest steps in the car.
 
 On the phone (Samsung): Settings → Connections → Mobile Hotspot and Tethering → Mobile
 Hotspot → ⚙: note the network name and password, set **Band: 2.4 GHz** (the Pi Zero 2 W
@@ -176,7 +179,7 @@ phone_hotspot_password = "…"               # its password
 only while the phone itself is connected to a Wi-Fi network (the Galaxy A56 refuses with
 the hotspot alone; if it is still on a Wi-Fi besides the hotspot, the switch works, which
 can look as if it worked before). So this mode uses adb's fixed port 5555 instead, which
-needs no switch at all. Set it up once after every restart of the phone:
+needs no switch at all. Turn it on once, with the laptop:
 
 1. Phone: Developer options → **USB debugging** on.
 2. Phone to the laptop with a USB cable: `adb devices` (the first time, confirm *Allow USB
@@ -184,14 +187,30 @@ needs no switch at all. Set it up once after every restart of the phone:
 3. The first time the Pi connects on port 5555, the phone may ask *Allow USB debugging?*
    for the Pi's key: tick *Always allow from this computer* and allow.
 
-The phone then accepts adb on port 5555 on every network until it restarts, and the Pi
-tries that port first. Note that the port stays open on other networks too, and that this
-adb connection isn't encrypted: only keys the phone trusts get in, but on a public Wi-Fi
-others can see the port. Switch it off with `adb usb` or by restarting the phone.
+The phone then accepts adb on port 5555 on every network until it restarts. On the
+phone's hotspot the Pi tries only that port, every few seconds.
 
-**No tap at all:** a phone routine can turn the hotspot on when the car's Bluetooth
-connects, e.g. Samsung *Modes and Routines*: If *Bluetooth device connected* (the car) →
-Then *Mobile Hotspot* on (and off again when the car disconnects).
+**After a phone restart** the port is closed again. The Pi notices (the phone refuses the
+port for 20 s) and turns it back on itself, no laptop needed:
+
+1. The Pi leaves the phone's hotspot and starts its own Wi-Fi (`wifi_ssid`, by default
+   "MirrorLink-Pi"); the car screen says *PHONE RESTARTED?* and what to do:
+2. Phone: hotspot off, join the Wi-Fi "MirrorLink-Pi" (the "no internet" prompt: don't
+   answer it, go to the home screen), Developer options → **Wireless debugging** on.
+3. The Pi connects over Wireless debugging, runs `adb tcpip 5555` (the connection drops
+   for a moment while adb restarts on the phone), connects on port 5555 and shows the
+   phone. If the phone no longer knows the Pi, the same page takes the pairing code.
+
+This drive runs on the Pi's Wi-Fi; from the next start on the phone's hotspot is enough
+again. The session log shows `phone_port_closed`, `phone_fallback` and `phone_tcpip_on`.
+
+Note that the port stays open on other networks too, and that this adb connection isn't
+encrypted: only keys the phone trusts get in, but on a public Wi-Fi others can see the
+port. Switch it off with `adb usb` or by restarting the phone.
+
+**No tap at all (untested):** a phone routine can turn the hotspot on when the car's
+Bluetooth connects, e.g. Samsung *Modes and Routines*: If *Bluetooth device connected*
+(the car) → Then *Mobile Hotspot* on (and off again when the car disconnects).
 
 Back to the Pi's own hotspot: `wifi_mode = "hotspot"` (or delete the line).
 

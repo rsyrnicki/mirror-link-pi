@@ -177,11 +177,33 @@ def _variant_manager(cfg: Config, variants_file: Path, session: Session) -> Vari
 
 
 def _start_phone_client_mode(cfg: Config, phone_link, router: InputRouter,
-                             stop: threading.Event, session: Session) -> None:
+                             stop: threading.Event, session: Session,
+                             extras: list) -> None:
     """wifi_mode = "client": the Pi joins the phone's hotspot and finds the phone at
-    the gateway address it hands out. No DHCP server of our own on Wi-Fi."""
-    from .phone import ensure_phone_hotspot_client, join_phone_hotspot, wifi_gateway
+    the gateway address it hands out, on adb's fixed port. No DHCP server of our own
+    on Wi-Fi, unless the port stays closed (the phone restarted): then the Pi falls
+    back to its own hotspot so Wireless debugging can turn the port back on."""
+    from .phone import (
+        ensure_phone_hotspot_client,
+        join_phone_hotspot,
+        park_phone_hotspot_client,
+        wifi_gateway,
+    )
     pc = cfg.phone
+    fallback = threading.Event()
+    phone_link.client_mode = True
+    phone_link.on_port_closed = fallback.set
+
+    def reopen_port_on_own_hotspot() -> None:
+        log.warning("phone: adb port closed (phone restarted?): switching to the Pi's "
+                    "own Wi-Fi %r so the phone can turn it back on", pc.wifi_ssid)
+        session.event("phone_fallback", reason="adb port closed", ssid=pc.wifi_ssid)
+        session.note("PHONE FALLBACK", f"adb port closed: Pi's own Wi-Fi {pc.wifi_ssid!r}")
+        park_phone_hotspot_client()
+        wifi_dhcp, candidates = _start_pi_hotspot(cfg, stop, session)
+        extras.append(wifi_dhcp)
+        phone_link.start_reopening_port(pc.wifi_ssid, pc.address.partition("/")[0],
+                                        candidates)
 
     def keep_joined() -> None:
         result = ""
@@ -196,7 +218,7 @@ def _start_phone_client_mode(cfg: Config, phone_link, router: InputRouter,
         if not result.startswith("joining"):
             return
         joined = None
-        while not stop.is_set():
+        while not stop.is_set() and not fallback.is_set():
             gateway = wifi_gateway(pc.interface)
             if bool(gateway) != joined:
                 joined = bool(gateway)
@@ -206,7 +228,9 @@ def _start_phone_client_mode(cfg: Config, phone_link, router: InputRouter,
                          else "not joined: waiting for the phone's hotspot")
             if not joined:
                 join_phone_hotspot(pc.interface)     # scans now instead of in a minute
-            stop.wait(5.0)
+            fallback.wait(5.0)
+        if fallback.is_set() and not stop.is_set():
+            reopen_port_on_own_hotspot()
     threading.Thread(target=keep_joined, name="phone-hotspot", daemon=True).start()
 
     def candidates() -> list[str]:
@@ -219,17 +243,32 @@ def _start_phone_client_mode(cfg: Config, phone_link, router: InputRouter,
 
 
 def _start_phone_mode(cfg: Config, phone_link, router: InputRouter, stop: threading.Event,
-                      session: Session) -> DhcpServer | None:
-    """Hotspot + DHCP on the Wi-Fi interface + the scrcpy link (docs/phone-mode.md)."""
-    from .phone import HotspotSettings, ensure_hotspot
+                      session: Session) -> list:
+    """Hotspot + DHCP on the Wi-Fi interface + the scrcpy link (docs/phone-mode.md).
+    Returns the components to stop at the end (filled in later by a fallback)."""
     pc = cfg.phone
+    extras: list = []
     if pc.wifi_mode == "client":
-        _start_phone_client_mode(cfg, phone_link, router, stop, session)
-        return None
+        _start_phone_client_mode(cfg, phone_link, router, stop, session, extras)
+        return extras
     if pc.wifi_mode != "hotspot":
         log.warning("unknown wifi_mode %r: using the Pi's own hotspot", pc.wifi_mode)
+    wifi_dhcp, candidates = _start_pi_hotspot(cfg, stop, session, manage=pc.manage_hotspot)
+    extras.append(wifi_dhcp)
+    phone_link.candidates = candidates
+    router.attach_phone(phone_link.frame, phone_link)
+    guarded("phone", phone_link.run, stop, session)
+    return extras
+
+
+def _start_pi_hotspot(cfg: Config, stop: threading.Event, session: Session, *,
+                      manage: bool = True) -> tuple[DhcpServer, Callable[[], list[str]]]:
+    """The Pi's own Wi-Fi hotspot and its DHCP server. Returns the server and a
+    function giving the addresses of the phones on it."""
+    from .phone import HotspotSettings, ensure_hotspot
+    pc = cfg.phone
     server_ip, _, prefix = pc.address.partition("/")
-    if pc.manage_hotspot:
+    if manage:
         def hotspot() -> None:
             settings = HotspotSettings(pc.interface, pc.address, pc.wifi_ssid,
                                        pc.wifi_password, pc.wifi_country, pc.wifi_channel)
@@ -265,10 +304,7 @@ def _start_phone_mode(cfg: Config, phone_link, router: InputRouter, stop: thread
         except Exception:
             macs = None
         return wifi_dhcp.connected_addresses(macs)
-    phone_link.candidates = candidates
-    router.attach_phone(phone_link.frame, phone_link)
-    guarded("phone", phone_link.run, stop, session)
-    return wifi_dhcp
+    return wifi_dhcp, candidates
 
 
 def run(cfg: Config) -> int:
@@ -356,9 +392,9 @@ def run(cfg: Config) -> int:
                            if cfg.phone.enabled else "")
     guarded("health", health.run, stop, session)
 
-    wifi_dhcp = None
+    phone_extras: list = []
     if phone_link is not None:
-        wifi_dhcp = _start_phone_mode(cfg, phone_link, router, stop, session)
+        phone_extras = _start_phone_mode(cfg, phone_link, router, stop, session)
 
     exit_code = 0
 
@@ -382,8 +418,8 @@ def run(cfg: Config) -> int:
     try:
         stop.wait()
     finally:
-        for component in (link, phone_link, wifi_dhcp, health, dhcp, rfb, dap, ssdp, screen,
-                          led):
+        for component in (link, phone_link, *phone_extras, health, dhcp, rfb, dap, ssdp,
+                          screen, led):
             if component is not None:
                 component.stop()
         http_server.shutdown()

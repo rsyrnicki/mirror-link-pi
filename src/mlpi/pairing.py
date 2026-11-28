@@ -29,12 +29,19 @@ BAD = "#e53935"
 Target = tuple[str, object]
 
 
+TITLE = "PAIR WITH YOUR PHONE"
+INTRO = ("1. PHONE: DEVELOPER OPTIONS > WIRELESS DEBUGGING",
+         "2. TAP: PAIR DEVICE WITH PAIRING CODE",
+         "3. TYPE THE 6-DIGIT CODE BELOW, THEN PAIR")
+
+
 class PairingPage:
     CODE_LEN = 6
     PORT_LEN = 5
 
     def __init__(self, frame: VideoFrame) -> None:
         self.frame = frame
+        self.title, self.intro = TITLE, INTRO
         self.width, self.height = frame.width, frame.height
         self.code = ""
         self.port = ""
@@ -75,6 +82,12 @@ class PairingPage:
     def set_message(self, text: str, colour: str = DIM) -> None:
         with self._lock:
             self.message, self.message_colour = text, colour
+            self.draw()
+
+    def set_intro(self, title: str = "", lines: list[str] | tuple[str, ...] = ()) -> None:
+        """Other instructions at the top (up to three lines); no arguments = pairing's."""
+        with self._lock:
+            self.title, self.intro = title or TITLE, tuple(lines)[:3] or INTRO
             self.draw()
 
     def ready(self) -> bool:
@@ -120,12 +133,9 @@ class PairingPage:
             p = Painter(buf, self.width, self.height)
             p.rect(0, 0, self.width, self.height, BG)
             self.targets = []
-            p.text(20, 16, "PAIR WITH YOUR PHONE", 3, TEXT)
-            lines = ("1. PHONE: DEVELOPER OPTIONS > WIRELESS DEBUGGING",
-                     "2. TAP: PAIR DEVICE WITH PAIRING CODE",
-                     "3. TYPE THE 6-DIGIT CODE BELOW, THEN PAIR")
-            for i, line in enumerate(lines):
-                p.text(20, 52 + i * 22, line, 2, DIM)
+            p.text(20, 16, self.title, 3, TEXT)
+            for i, line in enumerate(self.intro):
+                p.text(20, 52 + i * 22, line[:63], 2, DIM)
             self._field(p, (20, 140), "CODE", self.code, self.CODE_LEN, "code")
             port_label = "PORT (FOUND)" if self.port_found else "PORT"
             self._field(p, (20, 250), port_label, self.port, self.PORT_LEN, "port")
