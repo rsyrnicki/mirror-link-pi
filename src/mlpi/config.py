@@ -167,6 +167,9 @@ class PhoneConfig:
     system_decorations: bool = False     # the phone's own launcher + nav bar on the display
     keep_active: bool = True             # keep the phone awake while mirroring
     screen_off: bool = True              # phone's own screen off (not locked) meanwhile
+    # With screen_off: lock the phone this many seconds after it lost the Pi (car off),
+    # so touches in a pocket don't reach the dark but unlocked phone. 0 = never.
+    lock_when_lost: int = 15
     decoder: str = ""                    # "" = software h264; "h264_v4l2m2m" = Pi hardware
     decoder_threads: int = 1
     max_lag: float = 2.0                 # seconds behind the phone before skipping ahead

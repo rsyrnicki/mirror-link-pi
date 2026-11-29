@@ -783,6 +783,43 @@ REOPEN_JOINED = "PHONE IS ON THE WI-FI: NOW STEP 2"
 REOPEN_CONNECTED = "CONNECTED. TURNING PORT 5555 ON ..."
 
 
+GUARD_PID_FILE = "/data/local/tmp/mlpi-guard.pid"
+
+
+def guard_script(pi_ip: str, scid: int, seconds: int, *, interval: int = 3) -> str:
+    """Shell script for the phone: lock it when the Pi has been unreachable for
+    ``seconds``. With screen_off the phone's screen is dark but the phone is awake and
+    unlocked, and when the car switches off, the Pi is gone without closing anything:
+    the scrcpy server can take minutes to notice, and until then touches in a pocket
+    reach the phone (one called the emergency number). This runs on the phone itself:
+    ping the Pi, and after ``seconds`` without an answer stop this connection's scrcpy
+    server (which turns the screen back on) and send KEYCODE_SLEEP (screen off,
+    locked). It ends by itself when that server ends."""
+    s = f"{scid:08x}"
+    # "[x]rest" matches the server's "scid=xrest" but not this script's own command
+    # line, which contains the pattern itself.
+    pattern = f"scid=[{s[0]}]{s[1:]}"
+    misses = max(1, -(-seconds // interval))           # rounds without a ping answer
+    # The loop goes to the inner shell in single quotes, so $n stays its variable.
+    loop = (f"n=0; while sleep {interval}; do "
+            f"pgrep -f \"{pattern}\" >/dev/null || exit 0; "
+            f"if ping -c 1 -W 2 {pi_ip} >/dev/null 2>&1; then n=0; else n=$((n+1)); fi; "
+            f"if [ $n -ge {misses} ]; then pkill -f \"{pattern}\"; sleep 2; "
+            f"input keyevent 223; exit 0; fi; done")
+    return (f"kill $(cat {GUARD_PID_FILE} 2>/dev/null) 2>/dev/null; "
+            f"setsid nohup sh -c '{loop}' >/dev/null 2>&1 & echo $! > {GUARD_PID_FILE}")
+
+
+def local_ip_towards(ip: str) -> str:
+    """The Pi's own address on the way to ``ip`` (what the phone sees as the Pi)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((ip, 9))                               # no packet is sent
+            return s.getsockname()[0]
+    except OSError:
+        return ""
+
+
 def join_phone_hotspot(interface: str, *, run=subprocess.run) -> bool:
     """One attempt to connect now (NetworkManager alone rescans only every minute or
     two once nothing is found). True if the connection came up."""
@@ -1575,6 +1612,17 @@ class PhoneLink:
             time.sleep(0.3)
         raise PhoneDisconnected("scrcpy server did not start")
 
+    def _start_guard(self, serial: str, scid: int) -> None:
+        """Lock the phone when it loses the Pi (see guard_script)."""
+        seconds = int(getattr(self.cfg, "lock_when_lost", 0) or 0)
+        pi_ip = local_ip_towards(serial.rpartition(":")[0]) if ":" in serial else ""
+        if seconds <= 0 or not pi_ip:
+            return
+        out = self.adb.run("shell", guard_script(pi_ip, scid, seconds), serial=serial,
+                           timeout=10)
+        self._event("phone_guard", pi=pi_ip, seconds=seconds, rc=out.returncode,
+                    output=(out.stdout + out.stderr).strip()[:200])
+
     def _stream(self, serial: str) -> None:
         c = self.cfg
         directory = self.session.directory if self.session else None
@@ -1624,6 +1672,7 @@ class PhoneLink:
                 # Locking the phone blanks the virtual display; a dark (but unlocked)
                 # screen doesn't, and saves battery.
                 self._send(display_power_message(False))
+                self._start_guard(serial, scid)
             if self.launcher:
                 self.launcher.set_state(screen_on=not getattr(c, "screen_off", False))
             video.settimeout(10)

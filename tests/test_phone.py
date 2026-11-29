@@ -626,3 +626,79 @@ def test_client_mode_status_texts_fit_the_car_status_line():
         assert len(text) <= 37
     for message in (ph.REOPEN_WAITING, ph.REOPEN_JOINED, ph.REOPEN_CONNECTED):
         assert len(message) <= 40                       # the pairing page's message line
+
+
+def _guard_env(tmp_path, ping_ok):
+    import os
+    import stat
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {"ping": "exit 0" if ping_ok else "exit 1",
+             "input": f'echo "$@" >> {tmp_path}/input.log'}
+    for name, body in stubs.items():
+        path = bin_dir / name
+        path.write_text(f"#!/bin/sh\n{body}\n")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+
+
+@pytest.mark.parametrize("ping_ok", [False, True])
+def test_guard_locks_the_phone_only_when_the_pi_is_gone(tmp_path, monkeypatch, ping_ok):
+    """The guard script for real (with a stand-in ping and input): the Pi unreachable
+    → the scrcpy server is stopped and the phone gets KEYCODE_SLEEP; reachable → no."""
+    import subprocess
+    import time as t
+    monkeypatch.setattr(ph, "GUARD_PID_FILE", str(tmp_path / "guard.pid"))
+    scid = 0x0abcdef1
+    server = subprocess.Popen(["sh", "-c", "sleep 30", f"scid={scid:08x}"])
+    env = _guard_env(tmp_path, ping_ok)
+    try:
+        subprocess.run(["sh", "-c", ph.guard_script("192.168.8.1", scid, 2, interval=1)],
+                       env=env, check=True, timeout=5)
+        pid = int((tmp_path / "guard.pid").read_text())
+        deadline = t.monotonic() + 8
+        while t.monotonic() < deadline and server.poll() is None:
+            t.sleep(0.2)
+        if ping_ok:
+            assert server.poll() is None                  # Pi there: nothing happens
+            assert not (tmp_path / "input.log").exists()
+        else:
+            assert server.poll() is not None               # server stopped
+            for _ in range(40):
+                if (tmp_path / "input.log").exists():
+                    break
+                t.sleep(0.1)
+            assert (tmp_path / "input.log").read_text().split() == ["keyevent", "223"]
+    finally:
+        server.kill()
+        server.wait()
+    # The server is gone: the guard ends by itself.
+    for _ in range(40):
+        try:
+            import os
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        t.sleep(0.1)
+    else:
+        pytest.fail("guard still running")
+
+
+def test_guard_is_started_after_the_screen_goes_off(monkeypatch):
+    calls = []
+
+    class FakeAdb:
+        def run(self, *args, serial="", timeout=20.0):
+            calls.append(args)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(ph, "local_ip_towards", lambda ip: "192.168.8.1")
+    cfg = types.SimpleNamespace(adb="adb", adb_home="", launcher=False, lock_when_lost=15)
+    link = ph.PhoneLink(cfg, types.SimpleNamespace(width=800, height=480), switch=None,
+                        adb=FakeAdb())
+    link._start_guard("192.168.8.44:5555", 0x12345678)
+    assert calls[0][0] == "shell" and "ping -c 1 -W 2 192.168.8.1" in calls[0][1]
+    assert "scid=[1]2345678" in calls[0][1]
+    cfg.lock_when_lost = 0
+    link._start_guard("192.168.8.44:5555", 0x12345678)
+    assert len(calls) == 1                                # 0 = off

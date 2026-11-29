@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The phone locks itself 15 s after it lost the Pi (`lock_when_lost`). With
+  `screen_off` its screen is dark but the phone is awake and unlocked, and when the car
+  switches off the phone can take minutes to notice: touches in a pocket reached it
+  (one dialled the emergency number). A small watcher started on the phone pings the
+  Pi and, once it's gone, ends the mirroring and sends KEYCODE_SLEEP.
 - New `wifi_mode = "client"`: the Pi joins the phone's hotspot instead of running its
   own Wi-Fi. The phone keeps its mobile internet, and the Pi connects by itself as soon
   as the hotspot is on (retrying every 5 s). Wireless debugging can't be on while the

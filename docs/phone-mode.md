@@ -314,6 +314,7 @@ colour format the Pi has to convert in Python. Use `mlpi car-view` (desk test 2)
 | `system_decorations` | `false` | Samsung's secondary-display launcher + navigation bar on the virtual display |
 | `keep_active` | `true` | keeps the phone awake while mirroring |
 | `screen_off` | `true` | turns the phone's own screen off (without locking — a locked phone blanks the car screen) |
+| `lock_when_lost` | `15` | with `screen_off`: seconds after the phone lost the Pi (car switched off) until the phone locks itself; `0` = never |
 | `wifi_ssid` / `wifi_password` / `wifi_country` / `wifi_channel` | | the Pi's hotspot |
 
 ## Bluetooth audio auto-connect (experimental)
@@ -352,6 +353,14 @@ Bluetooth BTA2DP* means the car took the hint.
   stripped-down "secondary home" there), hence the Pi's launcher.
 - **Don't lock the phone** while mirroring: a locked phone blanks the car screen. The Pi
   turns the phone's own screen off without locking it (`screen_off`).
+- **The dark phone is awake and unlocked while mirroring:** touches on its own screen
+  still count. When the car switches off, the Pi is gone without a goodbye, and the
+  phone can take minutes to notice; in a pocket that once dialled the emergency number.
+  So the Pi starts a small watcher on the phone with each connection: it pings the Pi
+  every 3 s, and after `lock_when_lost` seconds (15) without an answer it ends the
+  mirroring and locks the phone (KEYCODE_SLEEP), like the power button. It ends by
+  itself when the connection ends normally. Session log: `phone_guard`. Extra safety
+  on Samsung: Settings → Display → *Accidental touch protection*.
 - **Wireless debugging** may switch itself off when the phone leaves a Wi-Fi network.
   The quick settings tile makes switching it back on one tap.
 - **Portrait-only apps** (e.g. some audiobook apps) show with black bars left and right.
